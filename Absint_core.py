@@ -114,3 +114,241 @@ class Absint:
         except sqlite3.Error as e:
             UI.err(f"Erro relação: {e}")
             return False
+
+def d_holehe(self, email):
+    email = email.strip().lower()
+    if not EMAIL_RE.match(email):
+        return UI.err("Email inválido")
+    UI.info(f"Holehe -> {email}")
+    out = None
+    for cmd in (["holehe", email], ["python", "-m", "holehe", email]):
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=180).decode(errors="ignore")
+            break
+        except FileNotFoundError:
+            continue
+        except Exception:
+            break
+    if not out:
+        return UI.err("Holehe não rodou")
+    c = 0
+    for line in out.splitlines():
+        m = re.search(r"\[\+\]\s+(\S+)", line)
+        if m:
+            self.add_relation("email", email, "service", m.group(1).lower(), "registered_on", "holehe")
+            c += 1
+    UI.ok(f"{c} serviços")
+
+def d_maigret(self, username):
+    u = username.strip()
+    if not USER_RE.match(u):
+        return UI.err("Username inválido")
+    UI.info(f"Maigret -> {u}")
+    cmds = []
+    p = os.path.expanduser("~/tools/maigret/maigret.py")
+    if os.path.exists(p):
+        cmds.append(["python", p, u, "--json", "ndjson"])
+    cmds.append(["maigret", u, "--json", "ndjson"])
+    out = None
+    for cmd in cmds:
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=240).decode(errors="ignore")
+            break
+        except FileNotFoundError:
+            continue
+        except Exception:
+            break
+    if not out:
+        return UI.err("Maigret não rodou")
+    c = 0
+    for line in out.splitlines():
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if (o.get("status") or {}).get("status") == "Claimed" and (o.get("url_user") or o.get("url")):
+            if self.add_relation("username", u.lower(), "url", o.get("url_user") or o.get("url"), "profile", "maigret"):
+                c += 1
+    UI.ok(f"{c} perfis")
+
+def d_harv(self, domain):
+    if not DOMAIN_RE.match(domain):
+        return UI.err("Domínio inválido")
+    UI.info(f"theHarvester -> {domain}")
+    h = os.path.expanduser("~/tools/theHarvester/theHarvester.py")
+    cmds = [["python", h, "-d", domain, "-b", "all"]] if os.path.exists(h) else []
+    cmds.append(["theHarvester", "-d", domain, "-b", "all"])
+    out = None
+    for cmd in cmds:
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=240).decode(errors="ignore")
+            break
+        except FileNotFoundError:
+            continue
+        except Exception:
+            break
+    if not out:
+        return UI.err("theHarvester não rodou")
+    ems = set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", out))
+    for e in ems:
+        self.add_relation("domain", domain, "email", e.lower(), "harvester_email", "theHarvester")
+    UI.ok(f"{len(ems)} emails")
+
+def d_hibp(self, email):
+    email = email.strip().lower()
+    if not EMAIL_RE.match(email):
+        return UI.err("Email inválido")
+    if not requests:
+        return UI.err("Instala requests")
+    UI.info(f"HIBP -> {email}")
+    try:
+        r = requests.get(f"https://haveibeenpwned.com/api/v3/breachedaccount/{email}?truncateResponse=true",
+                         headers={"User-Agent": "Absint/2.1"}, timeout=20)
+        if r.status_code == 200:
+            for breach in r.json():
+                self.add_relation("email", email, "service", breach.get("Name", "").lower(), "breached", "hibp")
+            UI.ok(f"{len(r.json())} vazamentos")
+        elif r.status_code == 404:
+            UI.ok("Nenhum vazamento encontrado")
+        else:
+            UI.warn(f"Status {r.status_code}")
+    except Exception as e:
+        UI.err(f"HIBP: {e}")
+
+def d_shodan(self, ip):
+    ip = ip.strip()
+    if not IP_RE.match(ip):
+        return UI.err("IP inválido")
+    if not requests:
+        return UI.err("Instala requests")
+    UI.info(f"Shodan InternetDB -> {ip}")
+    try:
+        r = requests.get(f"https://internetdb.shodan.io/{ip}", timeout=20)
+        if r.status_code != 200:
+            return UI.warn(f"Status {r.status_code}")
+        data = r.json()
+        for port in data.get("ports", []):
+            self.add_relation("ip", ip, "port", str(port), "open_port", "shodan")
+        for host in data.get("hostnames", []):
+            self.add_relation("ip", ip, "domain", host.lower(), "hostname", "shodan")
+        for vuln in data.get("vulns", []):
+            self.add_relation("ip", ip, "cve", vuln.lower(), "vulnerable", "shodan")
+        UI.ok(f"{len(data.get('ports', []))} portas, {len(data.get('vulns', []))} vulns")
+    except Exception as e:
+        UI.err(f"Shodan: {e}")
+
+def d_urlscan(self, domain):
+    if not DOMAIN_RE.match(domain):
+        return UI.err("Domínio inválido")
+    if not requests:
+        return UI.err("Instala requests")
+    UI.info(f"URLScan -> {domain}")
+    try:
+        r = requests.get("https://urlscan.io/api/v1/search/", params={"q": f"domain:{domain}", "size": 20}, timeout=25)
+        if r.status_code != 200:
+            return UI.warn(f"Status {r.status_code}")
+        results = r.json().get("results", [])
+        for item in results:
+            page = item.get("page", {})
+            url = page.get("url")
+            server = page.get("server")
+            if url:
+                self.add_relation("domain", domain, "url", url, "scanned_url", "urlscan")
+            if server:
+                self.add_relation("domain", domain, "service", server.lower(), "server", "urlscan")
+        UI.ok(f"{len(results)} resultados")
+    except Exception as e:
+        UI.err(f"URLScan: {e}")
+
+def d_virustotal(self, target):
+    target = target.strip().lower()
+    if not requests:
+        return UI.err("Instala requests")
+    UI.info(f"VirusTotal -> {target}")
+    api_key = os.environ.get("VT_API_KEY")
+    if not api_key:
+        return UI.warn("Define VT_API_KEY no ambiente (export VT_API_KEY=...)")
+    headers = {"x-apikey": api_key}
+    try:
+        if DOMAIN_RE.match(target):
+            r = requests.get(f"https://www.virustotal.com/api/v3/domains/{target}", headers=headers, timeout=20)
+        elif IP_RE.match(target):
+            r = requests.get(f"https://www.virustotal.com/api/v3/ip_addresses/{target}", headers=headers, timeout=20)
+        else:
+            return UI.err("Alvo inválido (domínio ou IP)")
+        if r.status_code != 200:
+            return UI.warn(f"Status {r.status_code}")
+        attrs = r.json().get("data", {}).get("attributes", {})
+        stats = attrs.get("last_analysis_stats", {})
+        for k, v in stats.items():
+            if v:
+                self.add_relation("domain" if DOMAIN_RE.match(target) else "ip", target, "vt_stat", f"{k}:{v}", "virustotal", "virustotal")
+        UI.ok(f"Stats: {stats}")
+    except Exception as e:
+        UI.err(f"VirusTotal: {e}")
+
+def d_censys(self, target):
+    if not requests:
+        return UI.err("Instala requests")
+    UI.info(f"Censys -> {target}")
+    api_id = os.environ.get("CENSYS_API_ID")
+    api_secret = os.environ.get("CENSYS_API_SECRET")
+    if not api_id or not api_secret:
+        return UI.warn("Define CENSYS_API_ID e CENSYS_API_SECRET")
+    try:
+        r = requests.post("https://search.censys.io/api/v2/hosts/search",
+                          auth=(api_id, api_secret),
+                          json={"q": target, "per_page": 20}, timeout=25)
+        if r.status_code != 200:
+            return UI.warn(f"Status {r.status_code}")
+        hits = r.json().get("result", {}).get("hits", [])
+        for hit in hits:
+            ip = hit.get("ip")
+            if ip:
+                self.add_relation("domain", target, "ip", ip, "censys_host", "censys")
+        UI.ok(f"{len(hits)} hosts")
+    except Exception as e:
+        UI.err(f"Censys: {e}")
+
+def show(self, v):
+    v = v.strip().lower()
+    rows = self.conn.execute("SELECT * FROM entities WHERE value LIKE ?", (f"%{v}%",)).fetchall()
+    if not rows:
+        return UI.warn("Nada encontrado")
+    for r in rows:
+        print(Fore.YELLOW + f"[{r['type']}] {r['value']} ({r['source']})")
+        for rel in self.conn.execute("SELECT e2.type, e2.value, r.relation, r.source FROM relations r JOIN entities e2 ON e2.id=r.entity_b WHERE r.entity_a=?", (r["id"],)).fetchall():
+            print(Fore.CYAN + f"  -> {rel['relation']}: [{rel['type']}] {rel['value']} ({rel['source']})")
+
+def stats(self):
+    print(Fore.YELLOW + "\n=== STATS ===")
+    for r in self.conn.execute("SELECT type, COUNT(*) n FROM entities GROUP BY type ORDER BY n DESC"):
+        print(Fore.CYAN + f"{r['type']:12s} {r['n']}")
+    print(Fore.GREEN + f"Total: {self.conn.execute('SELECT COUNT(*) FROM entities').fetchone()[0]} | Relações: {self.conn.execute('SELECT COUNT(*) FROM relations').fetchone()[0]}")
+
+def dump(self, fmt="json"):
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    if fmt == "csv":
+        out = os.path.join(BASE, f"absint_{ts}.csv")
+        with open(out, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["type", "value", "source", "first_seen"])
+            for r in self.conn.execute("SELECT type, value, source, first_seen FROM entities"):
+                w.writerow([r["type"], r["value"], r["source"], r["first_seen"]])
+        UI.ok(f"CSV: {out}")
+    else:
+        out = os.path.join(BASE, f"absint_{ts}.json")
+        data = {"entities": [dict(r) for r in self.conn.execute("SELECT * FROM entities")],
+                "relations": [dict(r) for r in self.conn.execute("SELECT * FROM relations")]}
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        UI.ok(f"JSON: {out}")
+
+def clear(self):
+    if input(Fore.RED + "Apaga TUDO. Digita CONFIRMAR: " + Style.RESET_ALL).strip() == "CONFIRMAR":
+        self.conn.execute("DELETE FROM relations")
+        self.conn.execute("DELETE FROM entities")
+        self.conn.commit()
+        UI.ok("Limpo")
+    else:
+        UI.warn("Cancelado")
